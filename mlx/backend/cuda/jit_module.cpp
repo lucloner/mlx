@@ -412,6 +412,9 @@ JitModule::JitModule(
     const std::string& module_name,
     const KernelBuilder& builder,
     bool use_disk_cache) {
+  // [OLLAMA LOCAL PATCH] CUDA modules are context-specific. A multi-GPU
+  // process must load each module into the requesting device's context.
+  device.make_current();
   // Will hold the actual device executable source code and kernel names
   std::string ptx;
   std::vector<std::pair<std::string, std::string>> ptx_kernels;
@@ -484,17 +487,20 @@ JitModule& get_jit_module(
   static auto* cache = new std::unordered_map<std::string, JitModule>;
   static auto* mtx = new std::shared_mutex;
 
+  // [OLLAMA LOCAL PATCH] The same kernel name can be used on multiple GPUs;
+  // CUfunction handles are only valid in the context that loaded them.
+  auto key = std::to_string(device.cuda_device()) + ":" + name;
   {
     std::shared_lock rlock(*mtx);
-    if (auto it = cache->find(name); it != cache->end()) {
+    if (auto it = cache->find(key); it != cache->end()) {
       return it->second;
     }
   }
 
   std::unique_lock wlock(*mtx);
-  auto it = cache->find(name);
+  auto it = cache->find(key);
   if (it == cache->end()) {
-    it = cache->try_emplace(name, device, name, builder, use_disk_cache).first;
+    it = cache->try_emplace(key, device, name, builder, use_disk_cache).first;
   }
   return it->second;
 }
