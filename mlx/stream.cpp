@@ -45,7 +45,10 @@ Stream default_stream(Device d) {
   }
   auto& s = default_stream_storage(d);
   if (!s.has_value()) {
-    s = new_stream(d.type);
+    // [OLLAMA LOCAL PATCH] Preserve the requested device index. Using d.type
+    // here always creates GPU streams on device 0, so rank 1's arrays and NCCL
+    // collectives end up on the wrong GPU in multi-GPU jobs.
+    s = new_stream(d);
   }
   return s.value();
 }

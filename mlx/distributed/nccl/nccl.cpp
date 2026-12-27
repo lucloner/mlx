@@ -1,6 +1,9 @@
-// NCCL distributed support currently requires Unix socket APIs
-// TODO: Add Windows Winsock2 support for Windows builds
-#ifndef _WIN32
+// [OLLAMA LOCAL PATCH] Winsock2 bootstrap for the Windows NCCL port.
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <sys/socket.h>
@@ -13,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <atomic>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -26,6 +30,63 @@
 #include "mlx/utils.h"
 
 namespace mlx::core::distributed::nccl {
+
+#ifdef _WIN32
+struct WinSockLifetime {
+  WinSockLifetime() {
+    WSADATA data;
+    WSAStartup(MAKEWORD(2, 2), &data);
+  }
+  ~WinSockLifetime() {
+    WSACleanup();
+  }
+};
+static WinSockLifetime g_winsock_lifetime;
+
+using socket_t = SOCKET;
+constexpr socket_t kInvalidSocket = INVALID_SOCKET;
+inline int socketError() {
+  return WSAGetLastError();
+}
+inline int connectionRefused() {
+  return socketError() == WSAECONNREFUSED;
+}
+inline void closeSocket(socket_t sock) {
+  closesocket(sock);
+}
+inline std::string socketErrorString(int error) {
+  char* buffer = nullptr;
+  FormatMessageA(
+      FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+          FORMAT_MESSAGE_IGNORE_INSERTS,
+      nullptr,
+      error,
+      0,
+      reinterpret_cast<char*>(&buffer),
+      0,
+      nullptr);
+  std::string message = buffer ? buffer : "unknown socket error";
+  if (buffer) {
+    LocalFree(buffer);
+  }
+  return message;
+}
+#else
+using socket_t = int;
+constexpr socket_t kInvalidSocket = -1;
+inline int socketError() {
+  return errno;
+}
+inline int connectionRefused() {
+  return socketError() == ECONNREFUSED;
+}
+inline void closeSocket(socket_t sock) {
+  close(sock);
+}
+inline std::string socketErrorString(int error) {
+  return strerror(error);
+}
+#endif
 
 // Can be tuned with MLX_NCCL_TIMEOUT
 constexpr int nccl_timeout = 300000; // miliseconds
@@ -99,11 +160,10 @@ void dispatch_dtype(const array& arr, F&& f) {
   });
 }
 
-#ifndef _WIN32
-inline void sendAll(int sock, const void* buf, size_t len) {
+inline void sendAll(socket_t sock, const void* buf, size_t len) {
   const char* ptr = reinterpret_cast<const char*>(buf);
   while (len > 0) {
-    ssize_t sent = send(sock, ptr, len, 0);
+    auto sent = send(sock, ptr, static_cast<int>(len), 0);
     if (sent <= 0) {
       perror("send");
       exit(1);
@@ -113,10 +173,10 @@ inline void sendAll(int sock, const void* buf, size_t len) {
   }
 }
 
-inline void recvAll(int sock, void* buf, size_t len) {
+inline void recvAll(socket_t sock, void* buf, size_t len) {
   char* ptr = reinterpret_cast<char*>(buf);
   while (len > 0) {
-    ssize_t rec = recv(sock, ptr, len, 0);
+    auto rec = recv(sock, ptr, static_cast<int>(len), 0);
     if (rec <= 0) {
       perror("recv");
       exit(1);
@@ -125,9 +185,7 @@ inline void recvAll(int sock, void* buf, size_t len) {
     len -= rec;
   }
 }
-#endif // _WIN32
 
-#ifndef _WIN32
 inline void bootstrap_unique_id(
     ncclUniqueId& id,
     int rank,
@@ -146,61 +204,75 @@ inline void bootstrap_unique_id(
     CHECK_NCCL(ncclGetUniqueId(&id));
 
     // create a socket to send the unique id to all other ranks
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    socket_t sock = socket(AF_INET, SOCK_STREAM, 0);
 
-    if (sock < 0) {
+    if (sock == kInvalidSocket) {
       std::ostringstream msg;
-      msg << "[nccl] Couldn't create socket (error: " << errno << ")";
+      msg << "[nccl] Couldn't create socket (error: " << socketError() << ")";
       throw std::runtime_error(msg.str());
     }
 
     sockaddr_in serv = {};
     serv.sin_family = AF_INET;
-    serv.sin_addr.s_addr = htonl(INADDR_ANY);
+    // [OLLAMA LOCAL PATCH] Bind the rank-0 bootstrap listener to the
+    // bootstrap host address (127.0.0.1 for same-host tensor parallel)
+    // instead of INADDR_ANY. An ANY-bound listener opens the port on every
+    // adapter, which triggers Windows Firewall approval prompts on the
+    // Public-profile virtual adapters and is never needed for local SPMD.
+    // Non-literal hostnames (multi-node setups) keep the old ANY behavior.
+    if (inet_pton(AF_INET, host.c_str(), &serv.sin_addr) != 1) {
+      serv.sin_addr.s_addr = htonl(INADDR_ANY);
+    }
     serv.sin_port = htons(port);
 
     int reuse = 1;
     // Without this, if rank-0 crashes or restarts process quickly,
     // the OS might refuse to let binding to the same port, so reuse
 
-    if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
+    if (setsockopt(
+            sock,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            reinterpret_cast<const char*>(&reuse),
+            static_cast<int>(sizeof(reuse))) < 0) {
       std::ostringstream msg;
-      msg << "[nccl] setsockopt() failed: " << strerror(errno);
+      msg << "[nccl] setsockopt() failed: "
+          << socketErrorString(socketError());
       throw std::runtime_error(msg.str());
     }
 
     if (bind(sock, reinterpret_cast<sockaddr*>(&serv), sizeof(serv)) < 0) {
       std::ostringstream msg;
-      msg << "[nccl] bind() failed: " << strerror(errno);
+      msg << "[nccl] bind() failed: " << socketErrorString(socketError());
       throw std::runtime_error(msg.str());
     }
     if (listen(sock, size - 1) < 0) {
       std::ostringstream msg;
-      msg << "[nccl] listen() failed: " << strerror(errno);
+      msg << "[nccl] listen() failed: " << socketErrorString(socketError());
       throw std::runtime_error(msg.str());
     }
 
     for (int peer = 1; peer < size; ++peer) {
-      int conn = accept(sock, nullptr, nullptr);
-      if (conn < 0) {
+      socket_t conn = accept(sock, nullptr, nullptr);
+      if (conn == kInvalidSocket) {
         std::ostringstream msg;
-        msg << "[nccl] accept() failed: " << strerror(errno);
+        msg << "[nccl] accept() failed: " << socketErrorString(socketError());
         throw std::runtime_error(msg.str());
       }
       sendAll(conn, &id, sizeof(id));
-      close(conn);
+      closeSocket(conn);
     }
-    close(sock);
+    closeSocket(sock);
 
   } else {
     // Here we want to make sure that rank 0 has enough time to bind
     // so we will retry to connect until elapsed time exceeds nccl_timeout
     // this is particularity important for multinode setup
 
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) {
+    socket_t sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock == kInvalidSocket) {
       std::ostringstream msg;
-      msg << "[nccl] socket() failed: " << strerror(errno);
+      msg << "[nccl] socket() failed: " << socketErrorString(socketError());
       throw std::runtime_error(msg.str());
     }
 
@@ -237,7 +309,7 @@ inline void bootstrap_unique_id(
           break;
         }
       }
-      if (errno != ECONNREFUSED) {
+      if (!connectionRefused()) {
         break;
       }
       ++attempt;
@@ -247,24 +319,15 @@ inline void bootstrap_unique_id(
     if (!connected) {
       std::ostringstream msg;
       msg << "[Rank " << rank << "] connect() failed after " << timeout_ms
-          << " milliseconds and " << attempt << " retries: " << strerror(errno);
-      close(sock);
+          << " milliseconds and " << attempt << " retries: "
+          << socketErrorString(socketError());
+      closeSocket(sock);
       throw std::runtime_error(msg.str());
     }
     recvAll(sock, &id, sizeof(id));
-    close(sock);
+    closeSocket(sock);
   }
 }
-#else // _WIN32
-inline void bootstrap_unique_id(
-    ncclUniqueId& id,
-    int rank,
-    int size,
-    const std::string& initMethod) {
-  throw std::runtime_error(
-      "[nccl] Distributed NCCL is not yet supported on Windows");
-}
-#endif // _WIN32
 
 } // namespace detail
 
@@ -273,15 +336,16 @@ struct NCCLComm {
   ncclComm_t comm;
   int rank_;
   int size_;
+  int device_;
 
-  NCCLComm(ncclComm_t c, int rank, int size)
-      : comm(c), rank_(rank), size_(size) {}
+  NCCLComm(ncclComm_t c, int rank, int size, int device)
+      : comm(c), rank_(rank), size_(size), device_(device) {}
 
   static std::shared_ptr<NCCLComm>
-  create(int numRanks, int rank, ncclUniqueId commId) {
+  create(int numRanks, int rank, ncclUniqueId commId, int device) {
     ncclComm_t raw;
     CHECK_NCCL(ncclCommInitRank(&raw, numRanks, commId, rank));
-    return std::make_shared<NCCLComm>(raw, rank, numRanks);
+    return std::make_shared<NCCLComm>(raw, rank, numRanks, device);
   }
 
   static std::shared_ptr<NCCLComm> split(NCCLComm* source, int color, int key) {
@@ -292,7 +356,13 @@ struct NCCLComm {
     int new_rank, new_size;
     CHECK_NCCL(ncclCommUserRank(raw, &new_rank));
     CHECK_NCCL(ncclCommCount(raw, &new_size));
-    return std::make_shared<NCCLComm>(raw, new_rank, new_size);
+    return std::make_shared<NCCLComm>(raw, new_rank, new_size, source->device_);
+  }
+
+  ~NCCLComm() {
+    if (comm != nullptr) {
+      ncclCommDestroy(comm);
+    }
   }
 
   NCCLComm(const NCCLComm&) = delete;
@@ -308,17 +378,21 @@ class NCCLGroup : public GroupImpl {
       return;
     int ndev;
     CHECK_CUDA(cudaGetDeviceCount(&ndev));
-    CHECK_CUDA(cudaSetDevice(rank_ % ndev));
+    device_ = rank_ % ndev;
+    CHECK_CUDA(cudaSetDevice(device_));
     detail::bootstrap_unique_id(uniqueId_, rank_, size_, initMethod_);
-    comm_ = NCCLComm::create(size_, rank_, uniqueId_);
+    comm_ = NCCLComm::create(size_, rank_, uniqueId_, device_);
     initialized_ = true;
   }
   // Used by split() to wrap an already-created communicator
   NCCLGroup(std::shared_ptr<NCCLComm> comm, int rank, int size)
-      : rank_(rank), size_(size), comm_(std::move(comm)) {}
+      : rank_(rank), size_(size), comm_(std::move(comm)), device_(comm_->device_) {}
 
   Stream communication_stream(StreamOrDevice s) override {
-    return to_stream(s, Device::gpu);
+    // [OLLAMA LOCAL PATCH] Keep collectives on this rank's GPU. Device::gpu
+    // without an index always selects GPU 0, leaving rank 1 without a matching
+    // stream in multi-GPU jobs.
+    return to_stream(s, Device(Device::gpu, device_));
   }
 
   int rank() override {
@@ -330,6 +404,18 @@ class NCCLGroup : public GroupImpl {
   }
 
   void all_sum(const array& input, array& output, Stream stream) override {
+    static const bool debug = []() {
+      const char* value = std::getenv("OLLAMA_MLX_TP_DEBUG");
+      return value && std::strcmp(value, "1") == 0;
+    }();
+    static std::atomic<uint64_t> sequence{0};
+    if (debug) {
+      fprintf(stderr,
+              "[mlx-nccl] rank=%d seq=%llu op=all_sum count=%zu\\n",
+              rank_,
+              static_cast<unsigned long long>(sequence.fetch_add(1)),
+              input.size());
+    }
     detail::dispatch_dtype(input, [&](auto type_tag, ncclDataType_t dt) {
       using T = typename decltype(type_tag)::type;
       all_reduce_impl<T>(input, output, stream, dt, ncclSum);
@@ -344,6 +430,18 @@ class NCCLGroup : public GroupImpl {
   }
 
   void all_gather(const array& input, array& output, Stream stream) override {
+    static const bool debug = []() {
+      const char* value = std::getenv("OLLAMA_MLX_TP_DEBUG");
+      return value && std::strcmp(value, "1") == 0;
+    }();
+    static std::atomic<uint64_t> sequence{0};
+    if (debug) {
+      fprintf(stderr,
+              "[mlx-nccl] rank=%d seq=%llu op=all_gather count=%zu\\n",
+              rank_,
+              static_cast<unsigned long long>(sequence.fetch_add(1)),
+              input.size());
+    }
     detail::dispatch_dtype(input, [&](auto type_tag, ncclDataType_t dt) {
       using T = typename decltype(type_tag)::type;
       auto& encoder = cu::get_command_encoder(stream);
@@ -426,6 +524,7 @@ class NCCLGroup : public GroupImpl {
 
   int rank_;
   int size_;
+  int device_;
   std::string initMethod_;
   ncclUniqueId uniqueId_;
   std::shared_ptr<NCCLComm> comm_;
